@@ -19,7 +19,7 @@
 <img src="https://img.shields.io/badge/Deploy-%E9%9D%92%E9%BE%99%20%7C%20GitHub%20Actions-2088FF?style=for-the-badge&logo=githubactions&logoColor=white" />
 <img src="https://img.shields.io/badge/License-MIT-F472B6?style=for-the-badge" />
 
-[✨ 速览](#quick-overview) · [🔐 凭据](#credentials) · [🐧 青龙](#qinglong) · [☁️ Actions](#actions) · [✅ 判据](#success) · [🚫 边界](#usage-policy) · [✦ 星轨](#star-trail)
+[✨ 速览](#quick-overview) · [🔐 凭据](#credentials) · [🐧 青龙](#qinglong) · [☁️ Actions](#actions) · [✅ 判据](#success) · [🧠 原则](#design) · [📁 目录](#directory) · [🚫 边界](#usage-policy) · [✦ 星轨](#star-trail)
 
 </div>
 
@@ -48,6 +48,19 @@
 | **部署** | Windows、Linux、青龙面板、GitHub Actions。 |
 | **依赖** | Python 3.9+；运行时仅依赖 `requests`。 |
 | **成功判据** | 领取后 `claimed_today=true`，且公告奖励大于 0 时积分余额必须正增长。 |
+
+## ✨ 这是什么
+
+TeleAgent Daily 是 L0NE-6 独立维护的单文件每日奖励脚本。它只处理 TeleAgent 门户的 `daily_login` 任务：
+
+1. 读取任务是否可见、是否已领取和公告奖励；
+2. 已领取时直接返回 `ALREADY_CLAIMED`；
+3. 未领取时调用 `checkTask?type=daily_login`；
+4. 再读任务状态，确认 `claimed_today=true`；
+5. 公告奖励大于 0 时，继续比较积分余额是否真实增加；
+6. 输出逐账号 JSON 和最终汇总，不把单次 HTTP 200 当作成功。
+
+---
 
 ## 🔁 回读流程
 
@@ -286,11 +299,63 @@ python -m ruff check teleagent_daily.py tests
 
 ---
 
+<a id="design"></a>
+## 🧠 设计原则
+
+- **先读后领**：已领取不重复提交；
+- **双证据成功**：任务状态翻转，奖励大于 0 时还要看到余额正增长；
+- **账号隔离**：每账号独立 Session，单账号失败不阻断后续；
+- **失败可归因**：登录失效、任务不可见、未落账、余额未增加分别报告；
+- **不伪造余额**：积分读取失败时保留 `points_error`，不猜测到账；
+- **最小暴露**：`userId`、`operationToken`、`operToken` 不写入 JSON 和日志；
+- **最小依赖**：运行时仅依赖 `requests`。
+
+---
+
 ## 🔒 隐私说明
 
 本仓库不包含任何账号、userId、Token、Cookie、JWT、设备号、认证文件或运行日志。所有凭据均由环境变量、GitHub Secrets 或你自己的运行环境注入。
 
 请勿提交 `teleagent-report.json`、`teleagent-report.jsonl`、账号 JSON、Cookie 文本、截图和完整运行日志。
+
+---
+
+<a id="directory"></a>
+## 📁 目录结构
+
+```text
+TeleAgent-Daily/
+├── .github/workflows/teleagent.yml
+├── assets/
+│   ├── donate-alipay.jpg
+│   └── donate-wechat.png
+├── docs/
+│   ├── README.en.md
+│   ├── README.zh-Hant.md
+│   ├── README.ja.md
+│   ├── README.ko.md
+│   └── README.pt-BR.md
+├── tests/test_teleagent_daily.py
+├── teleagent_daily.py
+├── CHANGELOG.md
+├── LICENSE
+├── NOTICE.md
+├── THIRD_PARTY_NOTICES.md
+├── pyproject.toml
+├── requirements.txt
+└── README.md
+```
+
+---
+
+## 📦 版本与发布
+
+- 当前版本：`v1.0.0`（2026-11-24）；
+- 每次协议、字段、状态判据或脚本行为变化单独发布版本；
+- Release 附带完整 ZIP、单文件脚本和 `SHA256SUMS.txt`；
+- 公开包不包含 `userId`、Token、Cookie、报告或运行日志。
+
+下载页：<https://github.com/L0NE-6/TeleAgent-Daily/releases>
 
 ---
 
@@ -312,6 +377,15 @@ python -m ruff check teleagent_daily.py tests
 ## ⚠️ 免责声明
 
 本项目用于个人学习和合法的个人自动化。TeleAgent 的活动规则、接口、积分口径和账号资格由服务方决定；使用前请确认对应服务条款，并自行承担账号、网络、活动和接口变化带来的风险。
+
+---
+
+## 💬 反馈与贡献
+
+- [提交 Issue](https://github.com/L0NE-6/TeleAgent-Daily/issues)
+- [发起 Pull Request](https://github.com/L0NE-6/TeleAgent-Daily/pulls)
+
+反馈问题时，请附脱敏后的任务状态、积分余额变化、HTTP 状态和复现步骤。不要上传真实 `userId`、`operationToken`、`operToken`、Cookie 或完整账号日志。
 
 ---
 
