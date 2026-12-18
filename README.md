@@ -279,6 +279,12 @@ python teleagent_daily.py --only 1
 
 ---
 
+## 🎯 任务中心（积分福利社）
+
+- 每日登录积分沿用 `v2/checkDayTask` + `checkTask?type=daily_login` 双回读。
+- 福利社：`GET /companyStore/v3/checkDayTask?theme=light` 读取 `activity_data[]`，对 `action_type=api` 且 `action_status` 为 `incomplete`/`not_joined`/`fixed` 的活动直接 `GET jump_url`（去掉 `/superCowork/sapi` 后拼回网关）领取，并回读确认；同时读取 `GET /companyStore/checkTask` 列表（`first_login` / `monthly_basic`）。
+- 不自动处理：`web` / `view` / `popup` 类活动（需页面或桌面端交互）、21 天打卡上报（需桌面端真实事件）。
+
 ## 🧪 测试与静态检查
 
 ```powershell

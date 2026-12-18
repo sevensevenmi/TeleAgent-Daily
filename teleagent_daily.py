@@ -25,6 +25,13 @@ OPER_TOKEN_ENV = "TELEAGENT_OPER_TOKEN"
 STATUS_PATH = "/companyStore/v2/checkDayTask"
 CLAIM_PATH = "/companyStore/checkTask"
 POINTS_PATH = "/points/detail"
+# 积分福利社活动列表（v3）：activity_data[] 每项带 action_type / jump_url / action_status。
+# action_type=api 的活动由客户端直接 GET jump_url（去掉 /superCowork/sapi 前缀）领取。
+WELFARE_PATH = "/companyStore/v3/checkDayTask?theme=light"
+TASK_LIST_PATH = "/companyStore/checkTask"
+WELFARE_CLAIMABLE = frozenset(("incomplete", "not_joined", "fixed"))
+WELFARE_DONE = frozenset(("completed", "done", "claimed", "expired", "ended"))
+GATEWAY_BASE = "https://agent.teleai.com.cn/superCowork/sapi"
 REQUEST_TIMEOUT = 20
 USER_AGENT = "Mozilla/5.0 TeleAgent"
 
@@ -355,6 +362,191 @@ def parse_points(payload: Any) -> Optional[float]:
     return _number(data.get("pointsBalance"))
 
 
+def parse_welfare_activities(payload: Any) -> list[dict[str, Any]]:
+    if not isinstance(payload, Mapping):
+        return []
+    data = payload.get("data")
+    if not isinstance(data, Mapping):
+        return []
+    items: Any = None
+    for key in ("activity_data", "activities", "list"):
+        if isinstance(data.get(key), list):
+            items = data.get(key)
+            break
+    if not isinstance(items, list):
+        return []
+    return [item for item in items if isinstance(item, Mapping) and item.get("visible") is not False]
+
+
+def welfare_activity_name(activity: Mapping[str, Any]) -> str:
+    for key in ("name", "title", "activity_name", "activity_id", "id"):
+        value = activity.get(key)
+        if value not in (None, ""):
+            return str(value)
+    return "?"
+
+
+def claimable_welfare(activities: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    return [
+        activity
+        for activity in activities
+        if str(activity.get("action_type") or "") == "api"
+        and str(activity.get("jump_url") or "").strip()
+        and str(activity.get("action_status") or "") in WELFARE_CLAIMABLE
+    ]
+
+
+def welfare_claim_url(jump_url: Any) -> str:
+    """对齐网页端：jump_url 去掉 /superCowork/sapi 后拼回网关根。"""
+    raw = str(jump_url or "").strip()
+    if not raw:
+        return ""
+    stripped = raw.replace("/superCowork/sapi", "")
+    if re.match(r"^https?://", stripped):
+        return stripped
+    if stripped.startswith("/"):
+        return GATEWAY_BASE + stripped
+    return ""
+
+
+def run_welfare_tasks(
+    session: requests.Session,
+    base_url: str,
+    account: Account,
+    secrets: Sequence[str],
+    *,
+    query_only: bool = False,
+) -> dict[str, Any]:
+    """福利社活动：读取 v3 列表，领取可领取的 api 活动并回读确认（best-effort）。"""
+    summary: dict[str, Any] = {
+        "total": 0,
+        "claimed": [],
+        "pending": [],
+        "errors": [],
+        "legacy": [],
+    }
+    try:
+        payload, _ = _request_json(
+            session,
+            "GET",
+            base_url + WELFARE_PATH,
+            headers=_headers(account),
+            secrets=secrets,
+        )
+    except APIError as exc:
+        if exc.http_status not in (404, 405):
+            summary["errors"].append("welfare list: %s" % _redact(exc.message, secrets))
+        return summary
+
+    activities = parse_welfare_activities(payload)
+    summary["total"] = len(activities)
+    claimed_names: list[str] = []
+    if not query_only:
+        for activity in claimable_welfare(activities):
+            name = welfare_activity_name(activity)
+            url = welfare_claim_url(activity.get("jump_url"))
+            if not url:
+                summary["errors"].append("%s: invalid jump_url" % name)
+                continue
+            try:
+                _request_json(
+                    session,
+                    "GET",
+                    url,
+                    headers=_headers(account),
+                    secrets=secrets,
+                )
+                summary["claimed"].append(name)
+                claimed_names.append(name)
+            except APIError as exc:
+                summary["errors"].append("%s: %s" % (name, _redact(exc.message, secrets)))
+
+    for activity in activities:
+        name = welfare_activity_name(activity)
+        status = str(activity.get("action_status") or "")
+        if (
+            str(activity.get("action_type") or "") == "api"
+            and status in WELFARE_CLAIMABLE
+            and name not in claimed_names
+        ):
+            continue
+        if status not in WELFARE_DONE:
+            summary["pending"].append(
+                "%s(%s/%s)" % (name, activity.get("action_type") or "?", status or "?")
+            )
+
+    if claimed_names:
+        try:
+            again, _ = _request_json(
+                session,
+                "GET",
+                base_url + WELFARE_PATH,
+                headers=_headers(account),
+                secrets=secrets,
+            )
+            by_name = {welfare_activity_name(a): a for a in parse_welfare_activities(again)}
+            for name in claimed_names:
+                current = by_name.get(name)
+                if current and str(current.get("action_status") or "") in WELFARE_CLAIMABLE:
+                    summary["errors"].append("%s: status unchanged after claim" % name)
+        except APIError as exc:
+            summary["errors"].append("welfare readback: %s" % _redact(exc.message, secrets))
+
+    try:
+        legacy_payload, _ = _request_json(
+            session,
+            "GET",
+            base_url + TASK_LIST_PATH,
+            headers=_headers(account),
+            secrets=secrets,
+        )
+        data = legacy_payload.get("data") if isinstance(legacy_payload, Mapping) else None
+        items = data if isinstance(data, list) else data.get("list") if isinstance(data, Mapping) else None
+        if isinstance(items, list):
+            summary["legacy"] = [
+                "%s:%s"
+                % (
+                    item.get("task_code") or "?",
+                    item.get("status")
+                    or item.get("task_status")
+                    or ("claimed" if item.get("claimed") is True else "pending"),
+                )
+                for item in items
+                if isinstance(item, Mapping)
+            ]
+    except APIError:
+        pass
+    return summary
+
+
+def _attach_welfare(
+    result: dict[str, Any],
+    session: requests.Session,
+    base_url: str,
+    account: Account,
+    secrets: Sequence[str],
+    *,
+    query_only: bool,
+) -> dict[str, Any]:
+    welfare = run_welfare_tasks(
+        session,
+        base_url,
+        account,
+        secrets,
+        query_only=query_only,
+    )
+    result["welfare"] = welfare
+    parts = [str(result.get("message") or "")]
+    if welfare["claimed"]:
+        parts.append("福利社领取：" + "、".join(welfare["claimed"]))
+    if welfare["pending"]:
+        parts.append("福利社待完成：" + "、".join(welfare["pending"]))
+    if welfare["errors"]:
+        parts.append("福利社：" + "；".join(welfare["errors"][:2]))
+    result["message"] = "；".join(part for part in parts if part)[:600]
+    return result
+
+
 def _read_status(
     session: requests.Session,
     base_url: str,
@@ -458,43 +650,64 @@ def check_account(
             secrets,
         )
         if before["claimed_today"]:
-            return _result(
+            return _attach_welfare(
+                _result(
+                    account,
+                    "ALREADY_CLAIMED",
+                    True,
+                    "today's daily login reward was already claimed",
+                    http_status=before_status,
+                    before=before,
+                    after=before,
+                    points_before=points_before,
+                    points_after=points_before,
+                    points_error=points_error,
+                ),
+                session,
+                resolved_base_url,
                 account,
-                "ALREADY_CLAIMED",
-                True,
-                "today's daily login reward was already claimed",
-                http_status=before_status,
-                before=before,
-                after=before,
-                points_before=points_before,
-                points_after=points_before,
-                points_error=points_error,
+                secrets,
+                query_only=(mode == "query"),
             )
         if not before["visible"]:
-            return _result(
+            return _attach_welfare(
+                _result(
+                    account,
+                    "INACTIVE",
+                    False,
+                    "daily login task is not visible for this account",
+                    http_status=before_status,
+                    before=before,
+                    after=before,
+                    points_before=points_before,
+                    points_after=points_before,
+                    points_error=points_error,
+                ),
+                session,
+                resolved_base_url,
                 account,
-                "INACTIVE",
-                False,
-                "daily login task is not visible for this account",
-                http_status=before_status,
-                before=before,
-                after=before,
-                points_before=points_before,
-                points_after=points_before,
-                points_error=points_error,
+                secrets,
+                query_only=(mode == "query"),
             )
         if mode == "query":
-            return _result(
+            return _attach_welfare(
+                _result(
+                    account,
+                    "AVAILABLE",
+                    True,
+                    "today's daily login reward is available",
+                    http_status=before_status,
+                    before=before,
+                    after=before,
+                    points_before=points_before,
+                    points_after=points_before,
+                    points_error=points_error,
+                ),
+                session,
+                resolved_base_url,
                 account,
-                "AVAILABLE",
-                True,
-                "today's daily login reward is available",
-                http_status=before_status,
-                before=before,
-                after=before,
-                points_before=points_before,
-                points_after=points_before,
-                points_error=points_error,
+                secrets,
+                query_only=True,
             )
 
         _, claim_status = _request_json(
@@ -517,17 +730,24 @@ def check_account(
             secrets,
         )
         if not after["claimed_today"]:
-            return _result(
+            return _attach_welfare(
+                _result(
+                    account,
+                    "CLAIM_NOT_APPLIED",
+                    False,
+                    "claim request returned success but claimed_today is still false",
+                    http_status=after_status or claim_status,
+                    before=before,
+                    after=after,
+                    points_before=points_before,
+                    points_after=points_after,
+                    points_error=points_error,
+                ),
+                session,
+                resolved_base_url,
                 account,
-                "CLAIM_NOT_APPLIED",
-                False,
-                "claim request returned success but claimed_today is still false",
-                http_status=after_status or claim_status,
-                before=before,
-                after=after,
-                points_before=points_before,
-                points_after=points_after,
-                points_error=points_error,
+                secrets,
+                query_only=False,
             )
 
         expected = _number(before.get("claimable_points")) or 0
@@ -537,30 +757,44 @@ def check_account(
             if isinstance(delta, float) and delta.is_integer():
                 delta = int(delta)
         if expected > 0 and (delta is None or delta <= 0):
-            return _result(
+            return _attach_welfare(
+                _result(
+                    account,
+                    "CREDIT_UNCONFIRMED",
+                    False,
+                    "claimed_today is true, but the points balance did not increase",
+                    http_status=after_status or claim_status,
+                    before=before,
+                    after=after,
+                    points_before=points_before,
+                    points_after=points_after,
+                    points_error=points_error,
+                ),
+                session,
+                resolved_base_url,
                 account,
-                "CREDIT_UNCONFIRMED",
-                False,
-                "claimed_today is true, but the points balance did not increase",
+                secrets,
+                query_only=False,
+            )
+        return _attach_welfare(
+            _result(
+                account,
+                "CLAIMED",
+                True,
+                "daily login confirmed by claimed_today and points readback",
                 http_status=after_status or claim_status,
                 before=before,
                 after=after,
                 points_before=points_before,
                 points_after=points_after,
+                credit=delta,
                 points_error=points_error,
-            )
-        return _result(
+            ),
+            session,
+            resolved_base_url,
             account,
-            "CLAIMED",
-            True,
-            "daily login confirmed by claimed_today and points readback",
-            http_status=after_status or claim_status,
-            before=before,
-            after=after,
-            points_before=points_before,
-            points_after=points_after,
-            credit=delta,
-            points_error=points_error,
+            secrets,
+            query_only=False,
         )
     except APIError as exc:
         return _result(

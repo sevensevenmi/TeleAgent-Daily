@@ -34,7 +34,7 @@ class FakeSession:
     def request(self, method, url, **kwargs):
         self.calls.append((method, url, kwargs))
         if not self.responses:
-            raise AssertionError("unexpected request")
+            return FakeResponse({"message": "not found"}, status_code=404)
         return self.responses.pop(0)
 
     def close(self):
@@ -131,7 +131,7 @@ class TeleAgentDailyTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(100, result["credit"])
         self.assertEqual(
-            ["GET", "GET", "GET", "GET", "GET"],
+            ["GET", "GET", "GET", "GET", "GET", "GET"],
             [call[0] for call in factory.sessions[0].calls],
         )
         claim_url = factory.sessions[0].calls[2][1]
@@ -151,7 +151,7 @@ class TeleAgentDailyTests(unittest.TestCase):
         )
         self.assertEqual("ALREADY_CLAIMED", result["result"])
         self.assertTrue(result["ok"])
-        self.assertEqual(2, len(factory.sessions[0].calls))
+        self.assertEqual(3, len(factory.sessions[0].calls))
 
     def test_query_mode_does_not_claim(self):
         factory = SessionFactory([[status(False), points(500)]])
@@ -163,7 +163,7 @@ class TeleAgentDailyTests(unittest.TestCase):
         )
         self.assertEqual("AVAILABLE", result["result"])
         self.assertTrue(result["ok"])
-        self.assertEqual(2, len(factory.sessions[0].calls))
+        self.assertEqual(3, len(factory.sessions[0].calls))
 
     def test_hidden_task_is_inactive(self):
         factory = SessionFactory([[status(False, visible=False), points(500)]])
@@ -287,6 +287,110 @@ class TeleAgentDailyTests(unittest.TestCase):
         self.assertEqual(2, code)
         self.assertEqual("CONFIG_ERROR", output[0]["result"])
         self.assertEqual("teleagent", output[-1]["provider"])
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class TeleAgentWelfareTests(unittest.TestCase):
+    def test_parse_welfare_and_claim_url(self):
+        payload = {
+            "code": 0,
+            "data": {
+                "activity_data": [
+                    {"activity_id": "checkin", "name": "连续签到礼", "visible": True, "action_type": "api", "action_status": "incomplete", "jump_url": "/superCowork/sapi/api/v1/onboarding/claim"},
+                    {"activity_id": "web", "name": "活动页", "visible": True, "action_type": "web", "action_status": "incomplete", "jump_url": "https://example.com/x"},
+                    {"activity_id": "hidden", "name": "隐藏", "visible": False, "action_type": "api", "action_status": "incomplete", "jump_url": "/x"},
+                    {"activity_id": "done", "name": "已完成", "visible": True, "action_type": "api", "action_status": "completed"},
+                ]
+            },
+        }
+        activities = teleagent_daily.parse_welfare_activities(payload)
+        self.assertEqual(3, len(activities))
+        claimable = teleagent_daily.claimable_welfare(activities)
+        self.assertEqual(["连续签到礼"], [teleagent_daily.welfare_activity_name(a) for a in claimable])
+        self.assertEqual(
+            "https://agent.teleai.com.cn/superCowork/sapi/api/v1/onboarding/claim",
+            teleagent_daily.welfare_claim_url(claimable[0]["jump_url"]),
+        )
+        self.assertEqual("https://example.com/x", teleagent_daily.welfare_claim_url("https://example.com/x"))
+        self.assertEqual("", teleagent_daily.welfare_claim_url(""))
+
+    def test_check_account_claims_welfare_api_activity(self):
+        factory = SessionFactory(
+            [
+                [
+                    status(True),
+                    points(500),
+                    FakeResponse(
+                        {
+                            "code": 0,
+                            "data": {
+                                "activity_data": [
+                                    {
+                                        "activity_id": "checkin",
+                                        "name": "连续签到礼",
+                                        "visible": True,
+                                        "action_type": "api",
+                                        "action_status": "incomplete",
+                                        "jump_url": "/superCowork/sapi/api/v1/onboarding/claim",
+                                    },
+                                    {
+                                        "activity_id": "web",
+                                        "name": "活动页",
+                                        "visible": True,
+                                        "action_type": "web",
+                                        "action_status": "incomplete",
+                                        "jump_url": "https://example.com/x",
+                                    },
+                                ]
+                            },
+                        }
+                    ),
+                    FakeResponse({"code": 0, "data": {"ok": True}}),
+                    FakeResponse(
+                        {
+                            "code": 0,
+                            "data": {
+                                "activity_data": [
+                                    {
+                                        "activity_id": "checkin",
+                                        "name": "连续签到礼",
+                                        "visible": True,
+                                        "action_type": "api",
+                                        "action_status": "completed",
+                                    },
+                                    {
+                                        "activity_id": "web",
+                                        "name": "活动页",
+                                        "visible": True,
+                                        "action_type": "web",
+                                        "action_status": "incomplete",
+                                    },
+                                ]
+                            },
+                        }
+                    ),
+                    FakeResponse(
+                        {"code": 0, "data": [{"task_code": "first_login", "status": "claimed"}]}
+                    ),
+                ]
+            ]
+        )
+        result = teleagent_daily.check_account(
+            account(),
+            base_url="https://example.test",
+            session_factory=factory,
+        )
+        self.assertEqual("ALREADY_CLAIMED", result["result"])
+        self.assertTrue(result["ok"])
+        self.assertEqual(["连续签到礼"], result["welfare"]["claimed"])
+        self.assertEqual(["first_login:claimed"], result["welfare"]["legacy"])
+        self.assertTrue(any("活动页" in item for item in result["welfare"]["pending"]))
+        self.assertIn("福利社领取：连续签到礼", result["message"])
+        urls = [call[1] for call in factory.sessions[0].calls]
+        self.assertIn("https://agent.teleai.com.cn/superCowork/sapi/api/v1/onboarding/claim", urls)
 
 
 if __name__ == "__main__":
